@@ -44,6 +44,7 @@ export class DiscordGateway implements DurableObject {
     private state: DurableObjectState;
     private env: Env;
     private ws: WebSocket | null = null;
+    private connecting = false;
     private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
     private heartbeatAcked = true;
     private token: string | null = null;
@@ -159,22 +160,41 @@ export class DiscordGateway implements DurableObject {
 
     // ── Connection logic ─────────────────────────────────────────
     private async connect(): Promise<void> {
-        // Determine the Gateway URL
-        let gatewayUrl = this.resumeGatewayUrl;
-        if (!gatewayUrl) {
-            gatewayUrl = await this.fetchGatewayUrl();
-        }
-        if (!gatewayUrl) {
-            this.log("failed to get gateway URL");
+        // 排他制御: 同時に複数の接続を張らない
+        if (this.connecting) {
+            this.log("connect() already in progress, skipping");
             return;
         }
-
-        // CF Workers fetch() requires https:// scheme for WebSocket upgrade
-        const httpsUrl = gatewayUrl.replace("wss://", "https://");
-        const wsUrl = `${httpsUrl}/?v=10&encoding=json`;
-        this.log(`connecting to ${wsUrl}`);
+        this.connecting = true;
 
         try {
+            // 古い WebSocket が残っていたらクローズ
+            if (this.ws) {
+                this.log("closing stale WebSocket before reconnect");
+                try {
+                    this.ws.close(1000, "reconnecting");
+                } catch {
+                    // ignore
+                }
+                this.ws = null;
+                this.stopHeartbeat();
+            }
+
+            // Determine the Gateway URL
+            let gatewayUrl = this.resumeGatewayUrl;
+            if (!gatewayUrl) {
+                gatewayUrl = await this.fetchGatewayUrl();
+            }
+            if (!gatewayUrl) {
+                this.log("failed to get gateway URL");
+                return;
+            }
+
+            // CF Workers fetch() requires https:// scheme for WebSocket upgrade
+            const httpsUrl = gatewayUrl.replace("wss://", "https://");
+            const wsUrl = `${httpsUrl}/?v=10&encoding=json`;
+            this.log(`connecting to ${wsUrl}`);
+
             const resp = await fetch(wsUrl, {
                 headers: { Upgrade: "websocket" },
             });
@@ -203,6 +223,8 @@ export class DiscordGateway implements DurableObject {
             await this.scheduleAlarm();
         } catch (err) {
             this.log(`connect error: ${String(err)}`);
+        } finally {
+            this.connecting = false;
         }
     }
 
@@ -354,14 +376,11 @@ export class DiscordGateway implements DurableObject {
             return;
         }
 
-        // Reconnect after a short delay (1-5s with jitter)
-        const delay = 1000 + Math.random() * 4000;
-        this.log(`scheduling reconnect in ${Math.round(delay)}ms`);
-        setTimeout(() => {
-            this.connect().catch((err) =>
-                this.log(`reconnect failed: ${String(err)}`)
-            );
-        }, delay);
+        // Alarm で再接続をスケジュール（setTimeout は DO スリープで消えるため使わない）
+        this.log("scheduling reconnect via alarm");
+        this.scheduleAlarm().catch((err) =>
+            this.log(`failed to schedule alarm: ${String(err)}`)
+        );
     }
 
     // ── IDENTIFY / RESUME / HEARTBEAT ────────────────────────────
